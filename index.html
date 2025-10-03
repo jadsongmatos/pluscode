@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Open Location Code Grid Overlay (SVG)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <style>
+    body { margin: 0; padding: 20px; font-family: 'Roboto', sans-serif; background-color: #f5f5f5; }
+    .container { max-width: 1200px; margin: 0 auto; }
+    h1 { text-align: center; color: #333; margin-bottom: 10px; }
+    .subtitle { text-align: center; color: #666; margin-bottom: 30px; }
+    #map { height: 600px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+    .controls {
+      margin-bottom: 20px; display: flex; gap: 15px; flex-wrap: wrap; align-items: center; justify-content: center;
+      padding: 15px; background: white; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.05);
+    }
+    .control-group { display: flex; flex-direction: column; align-items: flex-start; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    label { margin-bottom: 5px; font-weight: 500; color: #444; }
+    input, select { padding: 8px 12px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; }
+    button {
+      background: #1976D2; color: white; border: none; padding: 10px 20px; border-radius: 4px; cursor: pointer;
+      font-size: 14px; font-weight: 500; transition: background 0.3s;
+    }
+    button:hover { background: #1565C0; }
+    .info-panel { margin-top: 20px; padding: 15px; background: white; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.05); }
+    .info-panel h3 { margin-top: 0; color: #333; }
+    .code-display {
+      font-family: monospace; font-size: 18px; padding: 10px; background: #f9f9f9; border-radius: 4px;
+      border-left: 4px solid #1976D2; word-break: break-all;
+    }
+    .leaflet-tile svg { shape-rendering: crispEdges; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Open Location Code Grid Overlay (SVG)</h1>
+    <p class="subtitle">Plus Codes grid com tiles SVG + auto-fit de rótulos, contorno no texto e toggle único</p>
+
+    <div class="controls">
+      <button id="toggleGrid">Ocultar Grade e Rótulos</button>
+    </div>
+
+    <div id="map"></div>
+
+    <div class="info-panel">
+      <h3>Current Location Code</h3>
+      <div class="code-display" id="currentCode">Center of map location code</div>
+    </div>
+  </div>
+
+  <!-- Leaflet -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Lib oficial OLC (com fallback); se não carregar, usamos nosso encoder embutido -->
+  <script>window.__olcLoaded = false;</script>
+  <script src="https://cdn.jsdelivr.net/npm/open-location-code@1.0.4/openlocationcode.js"
+          onload="window.__olcLoaded = true"></script>
+  <script src="https://unpkg.com/open-location-code@1.0.4/openlocationcode.js"
+          onload="window.__olcLoaded = true"></script>
+
+  <script>
+    // ====== Encoder OLC spec-compliant (fallback), usado se a lib oficial não carregar ======
+    (function() {
+      const ALPHABET = '23456789CFGHJMPQRVWX';
+      const BASE = 20;
+      const SEPARATOR = '+';
+      const SEPARATOR_POS = 8;
+
+      function normalizeLng(lng) { while (lng < -180) lng += 360; while (lng >= 180) lng -= 360; return lng; }
+      function clipLat(lat) { return Math.min(Math.max(lat, -90), 90 - 1e-12); }
+
+      function encodePairs10(latD, lngD) {
+        let latInt = Math.floor(latD * 8000);
+        let lngInt = Math.floor(lngD * 8000);
+        const latDigits = new Array(5);
+        const lngDigits = new Array(5);
+        for (let i = 0; i < 5; i++) {
+          latDigits[i] = latInt % BASE;
+          lngDigits[i] = lngInt % BASE;
+          latInt = Math.floor(latInt / BASE);
+          lngInt = Math.floor(lngInt / BASE);
+        }
+        let out = '';
+        for (let i = 4; i >= 0; i--) out += ALPHABET[latDigits[i]] + ALPHABET[lngDigits[i]];
+        return out;
+      }
+
+      function encodeSpec(lat, lng, codeLen = 10) {
+        if (codeLen < 2 || codeLen > 15) throw new Error('codeLen inválido');
+        if (codeLen < 10 && (codeLen % 2) === 1) throw new Error('codeLen inválido (<10 deve ser par)');
+
+        lat = clipLat(lat);
+        lng = normalizeLng(lng);
+
+        const latD = lat + 90;
+        const lngD = lng + 180;
+
+        const pairs10 = encodePairs10(latD, lngD);
+
+        let code;
+        if (codeLen < 8) {
+          code = pairs10.slice(0, codeLen) + '0'.repeat(SEPARATOR_POS - codeLen) + SEPARATOR;
+        } else if (codeLen === 8) {
+          code = pairs10.slice(0, SEPARATOR_POS) + SEPARATOR;
+        } else if (codeLen === 10) {
+          code = pairs10.slice(0, SEPARATOR_POS) + SEPARATOR + pairs10.slice(SEPARATOR_POS, 10);
+        } else {
+          code = pairs10.slice(0, SEPARATOR_POS) + SEPARATOR + pairs10.slice(SEPARATOR_POS, 10);
+
+          // dígitos extras (grid 5x4) a partir das frações
+          let latGrid = Math.floor(((latD % 1 + 1) % 1) * 25000000);
+          let lngGrid = Math.floor(((lngD % 1 + 1) % 1) * 8192000);
+
+          const needed = codeLen - 10;
+          let extras = '';
+          for (let i = 0; i < needed; i++) {
+            const row = latGrid % 5;
+            const col = lngGrid % 4;
+            const idx = row * 4 + col;
+            extras = ALPHABET[idx] + extras;
+            latGrid = Math.floor(latGrid / 5);
+            lngGrid = Math.floor(lngGrid / 4);
+          }
+          code += extras;
+        }
+        return code.toUpperCase();
+      }
+
+      window.encodeOLC = function(lat, lng, len) {
+        try {
+          if (window.__olcLoaded && window.OpenLocationCode && typeof OpenLocationCode.encode === 'function') {
+            return OpenLocationCode.encode(lat, lng, len);
+          }
+        } catch (e) { /* ignore */ }
+        return encodeSpec(lat, lng, len == null ? 10 : len);
+      };
+    })();
+
+    // ====== Lógica da grade (até 15 dígitos) ======
+    function codeLenFromZoom(z) {
+      const Z = z;
+      if (Z >= 30) return 15;
+      if (Z >= 28) return 14;
+      if (Z >= 26) return 13;
+      if (Z >= 24) return 12;
+      if (Z >= 22) return 11;
+      if (Z >= 19) return 10;
+      if (Z >= 15) return 8;
+      if (Z >= 11) return 6;
+      if (Z >= 6)  return 4;
+      return 2;
+    }
+    function precisionForCodeLen(codeLen) {
+      const base = {2: 20, 4: 1, 6: 0.05, 8: 0.0025, 10: 0.000125};
+      if (codeLen <= 10) return { latp: base[codeLen], lngp: base[codeLen] };
+      let latp = base[10], lngp = base[10];
+      for (let k = 11; k <= codeLen; k++) { latp /= 5; lngp /= 4; }
+      return { latp, lngp };
+    }
+    function alignDown(value, step, base) {
+      return Math.floor((value - base) / step) * step + base;
+    }
+    // rótulo coerente com o nível
+    function labelForCell(lat, lng, codeLen) {
+      if (codeLen <= 8) {
+        const c8 = window.encodeOLC(lat, lng, 8);   // '7JVW52GR+'
+        const area8 = c8.replace('+', '');
+        return area8.slice(0, codeLen) + '+';
+      }
+      return window.encodeOLC(lat, lng, codeLen);
+    }
+
+    // ---- Auto-fit aproximado para SVG ----
+    const LABEL = { maxFontPx: 12, minFontPx: 7, hPad: 2, vPad: 2, charW: 0.6 }; // ~0.6×font para Arial
+    function fontPxToFit(text, cellPxW, cellPxH) {
+      const maxByH = Math.floor(cellPxH - 2 * LABEL.vPad);
+      if (maxByH < LABEL.minFontPx) return null;
+      const n = Math.max(1, text.length);
+      const maxByW = Math.floor((cellPxW - 2 * LABEL.hPad) / (LABEL.charW * n));
+      const target = Math.min(LABEL.maxFontPx, maxByH, maxByW);
+      if (target < LABEL.minFontPx) return null;
+      return target;
+    }
+
+    // ====== Mapa + Grid (SVG tiles) ======
+    const map = L.map('map', { maxZoom: 30 }).setView([40.7128, -74.0060], 12);
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      maxNativeZoom: 19,
+      maxZoom: 30
+    }).addTo(map);
+
+    let showGrid = true;
+
+    const gridLayer = L.GridLayer.extend({
+      createTile: function(coords) {
+        // cria um SVG 256x256 como "tile"
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('xmlns', svgNS);
+        svg.setAttribute('width', 256);
+        svg.setAttribute('height', 256);
+        svg.classList.add('leaflet-tile');
+
+        this.drawGrid(svg, coords);
+        return svg;
+      },
+
+      drawGrid: function(svg, coords) {
+        const zoom = coords.z;
+
+        // Limites geográficos do tile
+        const northWest = this._globalTileToLatLng(coords);
+        const southEast = this._globalTileToLatLng({ x: coords.x + 1, y: coords.y + 1, z: coords.z });
+        const bounds = { north: northWest.lat, south: southEast.lat, west: northWest.lng, east: southEast.lng };
+
+        // Cores fixas
+        const lineColor = '#FF0000'; // vermelho
+        const labelColor = '#FF6060'; // vermelho claro
+        const labelOpacity = 0.25; // fixo em 25%
+
+        if (!showGrid) return;
+
+        const codeLen = codeLenFromZoom(zoom);
+        const { latp, lngp } = precisionForCodeLen(codeLen);
+
+        function hexToRgb(hex) {
+          const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+          return m ? { r: parseInt(m[1],16), g: parseInt(m[2],16), b: parseInt(m[3],16) } : { r:0,g:0,b:0 };
+        }
+        const lineRgb = hexToRgb(lineColor);
+        const labelRgb = hexToRgb(labelColor);
+
+        // Ancoragem global em −90 / −180
+        const startLat = alignDown(bounds.south, latp, -90);
+        const startLng = alignDown(bounds.west,  lngp, -180);
+
+        const svgNS = 'http://www.w3.org/2000/svg';
+
+        // ===== linhas horizontais
+        for (let lat = startLat; lat <= bounds.north; lat += latp) {
+          const y = this._latToY(lat, bounds);
+          const line = document.createElementNS(svgNS, 'line');
+          line.setAttribute('x1', 0);
+          line.setAttribute('x2', 256);
+          line.setAttribute('y1', y);
+          line.setAttribute('y2', y);
+          line.setAttribute('stroke', `rgba(${lineRgb.r},${lineRgb.g},${lineRgb.b},0.7)`);
+          line.setAttribute('stroke-width', '1');
+          svg.appendChild(line);
+        }
+
+        // ===== linhas verticais
+        for (let lng = startLng; lng <= bounds.east; lng += lngp) {
+          const x = this._lngToX(lng, bounds);
+          const line = document.createElementNS(svgNS, 'line');
+          line.setAttribute('x1', x);
+          line.setAttribute('x2', x);
+          line.setAttribute('y1', 0);
+          line.setAttribute('y2', 256);
+          line.setAttribute('stroke', `rgba(${lineRgb.r},${lineRgb.g},${lineRgb.b},0.7)`);
+          line.setAttribute('stroke-width', '1');
+          svg.appendChild(line);
+        }
+
+        // ===== etiquetas — centro da célula (auto-fit) com CONTORNO
+        const pxPerDegX = 256 / (bounds.east - bounds.west);
+        const pxW = Math.abs(lngp * pxPerDegX);
+
+        // Altura em px (via Mercator)
+        const cLat = (bounds.north + bounds.south) / 2;
+        const merc = d => Math.log(Math.tan(Math.PI / 4 + (d * Math.PI / 360)));
+        const yN = merc(bounds.north), yS = merc(bounds.south);
+        const y1 = merc(cLat), y2 = merc(cLat + (latp > 0 ? latp : -latp));
+        const pxH = 256 * Math.abs(y1 - y2) / Math.abs(yN - yS);
+
+        const canTryLabels = (pxW >= 10 && pxH >= 10);
+
+        for (let lat = startLat; lat <= bounds.north; lat += latp) {
+          for (let lng = startLng; lng <= bounds.east; lng += lngp) {
+            const centerLat = lat + latp / 2;
+            const centerLng = lng + lngp / 2;
+            if (centerLat > bounds.north || centerLat < bounds.south || centerLng < bounds.west || centerLng > bounds.east) continue;
+            if (!canTryLabels) continue;
+
+            const label = labelForCell(centerLat, centerLng, codeLen);
+            const fontPx = fontPxToFit(label, pxW, pxH);
+            if (!fontPx) continue;
+
+            const x = this._lngToX(centerLng, bounds);
+            const y = this._latToY(centerLat, bounds);
+
+            const t = document.createElementNS(svgNS, 'text');
+            t.setAttribute('x', x);
+            t.setAttribute('y', y + fontPx * 0.35); // baseline tweak
+            t.setAttribute('text-anchor', 'middle');
+            t.setAttribute('font-family', 'Arial, sans-serif');
+            t.setAttribute('font-size', fontPx);
+            // preenchimento (cor + opacidade fixa de 25%)
+            t.setAttribute('fill', `rgba(${labelRgb.r},${labelRgb.g},${labelRgb.b},${labelOpacity})`);
+            // contorno (stroke) com mesma opacidade do preenchimento
+            t.setAttribute('stroke', `rgba(${labelRgb.r},${labelRgb.g},${labelRgb.b},${labelOpacity})`);
+            t.setAttribute('stroke-width', Math.max(0.75, fontPx * 0.12));
+            // garantir que o contorno renderize atrás do preenchimento
+            t.setAttribute('style', 'paint-order: stroke fill;');
+            t.textContent = label;
+            svg.appendChild(t);
+          }
+        }
+      },
+
+      // Conversões tile→latlng e lat/lng→px dentro do tile (Web Mercator)
+      _globalTileToLatLng: function(coords) {
+        const n = Math.PI - 2 * Math.PI * coords.y / Math.pow(2, coords.z);
+        const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+        const lng = (coords.x / Math.pow(2, coords.z)) * 360 - 180;
+        return { lat, lng };
+      },
+      _latToY: function(lat, bounds) {
+        const merc = d => Math.log(Math.tan(Math.PI / 4 + (d * Math.PI / 360)));
+        const yN = merc(bounds.north), yS = merc(bounds.south), yL = merc(lat);
+        return 256 * (yN - yL) / (yN - yS);
+      },
+      _lngToX: function(lng, bounds) {
+        return 256 * (lng - bounds.west) / (bounds.east - bounds.west);
+      }
+    });
+
+    let grid = new gridLayer();
+    grid.addTo(map);
+
+    function rebuildGrid() {
+      if (grid) map.removeLayer(grid);
+      grid = new gridLayer();
+      grid.addTo(map);
+    }
+
+    // Toggle para mostrar/ocultar grade e rótulos
+    document.getElementById('toggleGrid').addEventListener('click', function() {
+      showGrid = !showGrid;
+      if (showGrid) {
+        grid = new gridLayer();
+        grid.addTo(map);
+        document.getElementById('toggleGrid').textContent = 'Ocultar Grade e Rótulos';
+      } else {
+        map.removeLayer(grid);
+        document.getElementById('toggleGrid').textContent = 'Mostrar Grade e Rótulos';
+      }
+    });
+
+    // Clique: mostra um código de 11 no painel
+    map.on('click', function(e) {
+      const { lat, lng } = e.latlng;
+      const code = window.encodeOLC(lat, lng, 11);
+      document.getElementById('currentCode').textContent = code;
+    });
+
+    function updateCenterCode() {
+      const c = map.getCenter();
+      const code = window.encodeOLC(c.lat, c.lng, 11);
+      document.getElementById('currentCode').textContent = code;
+    }
+    map.on('moveend', updateCenterCode);
+    map.on('zoomend', updateCenterCode);
+    setTimeout(updateCenterCode, 500);
+  </script>
+</body>
+</html>
